@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# memsafe - admission control + hard memory isolation for heavy jobs on a shared Linux host (no root needed).
+# https://github.com/oncologylab/memsafe   MIT licence
+#
+# Layers
+#   1. FIFO admission queue: a job starts only when (a) every earlier queued job has started, (b) reserved GB + GB <= BUDGET,
+#      (c) MemAvailable - (reserved-but-not-yet-used GB of admitted jobs) - HOST_RESERVE >= GB, and (d) memory pressure is
+#      low (PSI full avg60 < PSI_FULL_MAX %). (c) means "free right now" is never trusted on its own: memory that admitted
+#      jobs will grow into is already spoken for.
+#   2. Per-job cgroup: systemd user scope with MemoryMax=GB, MemorySwapMax=0. An overrun kills that job only.
+#   3. Aggregate cgroup: every job runs inside memsafe.slice with MemoryMax=BUDGET, so even jobs that underestimate their
+#      reservation cannot together take the host down; the kernel kills inside the slice, never outside it.
+# OOM is verified (systemd Result=oom-kill), not inferred from exit code 137. --retry-gb reruns a verified OOM once with a
+# larger cap, and the retry goes back through the admission queue. Reservations are cleaned when the wrapper and its scope
+# are both gone, and after a reboot (boot id). Processes started without memsafe are not controlled - host-level
+# protection (earlyoom / user.slice cap, see contrib/host_memory_hardening.sh) covers those.
+set -uo pipefail
+MEMSAFE_VERSION=1.0.0
+
+usage() {
+  cat <<'USAGE'
+memsafe - memory-safe job queue for a shared Linux host (no root needed)
+
+Usage:
+  memsafe run [--retry-gb G2] GB LABEL -- command [args...]
+                       queue COMMAND until GB fits the budget, then run it in its own cgroup capped at GB
+                       (--retry-gb: rerun once at G2 GB after a verified out-of-memory kill)
+  memsafe status       budget, reservations, running and queued jobs, host memory and pressure
+  memsafe log [N]      last N finished jobs (result, exit code, peak GB, wait)
+  memsafe doctor       check that this host supports memsafe (cgroup v2, systemd user session, ...)
+  memsafe setup        (re)write the memsafe.slice unit from the budget
+  memsafe version      print the version
+
+Configuration (environment, or KEY=value lines in $MEMSAFE_DIR/config):
+  MEMSAFE_DIR              state folder (default ~/.memsafe/<short hostname>)
+  BUDGET_GB                total GB for all memsafe jobs (default 85% of RAM - 16 GB)
+  HOST_RESERVE_GB          GB always left free for the host (default 24)
+  PSI_FULL_MAX             start no job while memory PSI full avg60 >= this % (default 5)
+  POLL_S                   seconds between admission checks (default 30)
+  MEMSAFE_SLICE            slice name (default memsafe.slice)
+  EXTRA_LEDGER             optional pid:label:gb file of another wrapper whose live jobs also count as reserved
+Environment variables MEMSAFE_BUDGET_GB, MEMSAFE_HOST_RESERVE_GB, MEMSAFE_PSI_FULL_MAX, MEMSAFE_POLL override the config.
+USAGE
+}
+case "${1:-}" in
+  version|--version|-V) echo "memsafe $MEMSAFE_VERSION"; exit 0 ;;
+  help|--help|-h|"") usage; [ -n "${1:-}" ]; exit $? ;;
+esac
+HOST=$(hostname -s)
+DIR=${MEMSAFE_DIR:-$HOME/.memsafe/$HOST}; mkdir -p "$DIR"
+[ -f "$DIR/config" ] && . "$DIR/config"
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+TOTAL=$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo)
+HOST_RESERVE_GB=${MEMSAFE_HOST_RESERVE_GB:-${HOST_RESERVE_GB:-24}}
+BUDGET_GB=${MEMSAFE_BUDGET_GB:-${BUDGET_GB:-$(( TOTAL * 85 / 100 - 16 ))}}
+PSI_FULL_MAX=${MEMSAFE_PSI_FULL_MAX:-${PSI_FULL_MAX:-5}}
+POLL_S=${MEMSAFE_POLL:-${POLL_S:-30}}
+SLICE=${MEMSAFE_SLICE:-memsafe.slice}
+LEDGER=$DIR/ledger; QUEUE=$DIR/queue; LOCK=$DIR/lock; JOBS=$DIR/jobs.tsv
+touch "$LEDGER" "$QUEUE"
+[ -s "$JOBS" ] || printf 'start\tend\tlabel\tcap_gb\tresult\trc\tpeak_gb\twaited_s\n' > "$JOBS"
+BOOT=$(cat /proc/sys/kernel/random/boot_id)
+CGBASE=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/$SLICE
+
+starttime() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
+unit_active() { [ "$(systemctl --user show "$1" -p ActiveState --value 2>/dev/null)" = active ]; }
+unit_cur_gb() { local f="$CGBASE/$1/memory.current"; [ -r "$f" ] && awk '{printf "%.1f", $1/1073741824}' "$f" || echo ""; }
+# optional reservations of another wrapper (EXTRA_LEDGER: lines pid:label:gb), counted while the pid is alive
+EXTRA_LEDGER=${MEMSAFE_EXTRA_LEDGER:-${EXTRA_LEDGER:-}}
+legacy_gb() { local f=$EXTRA_LEDGER; [ -n "$f" ] && [ -f "$f" ] || { echo 0; return; }
+  awk -F: '{ if (system("kill -0 " $1 " 2>/dev/null") == 0) s += $3 } END {print s + 0}' "$f"; }
+psi_full() { awk '/^full/ {split($3,a,"="); print a[2]}' /proc/pressure/memory; }
+
+# ledger / queue line: boot|pid|pid_starttime|unit|gb|label   (queue: same fields; gb of the request)
+valid() {  # keep lines whose wrapper is alive (same pid start time) or whose scope is still running, from this boot
+  local f=$1 tmp=$1.tmp b p st u gb lab
+  : > "$tmp"
+  while IFS='|' read -r b p st u gb lab; do
+    [ -z "$b" ] && continue
+    [ "$b" != "$BOOT" ] && continue
+    if [ "$(starttime "$p")" = "$st" ] || unit_active "$u"; then echo "$b|$p|$st|$u|$gb|$lab" >> "$tmp"; fi
+  done < "$f"
+  mv "$tmp" "$f"
+}
+
+setup() {
+  local ud=$HOME/.config/systemd/user
+  mkdir -p "$ud"
+  printf '[Unit]\nDescription=memsafe aggregate budget for heavy jobs (%s GB)\n\n[Slice]\nMemoryAccounting=yes\nMemoryMax=%sG\nMemorySwapMax=0\n' \
+    "$BUDGET_GB" "$BUDGET_GB" > "$ud/$SLICE.new"
+  if ! cmp -s "$ud/$SLICE.new" "$ud/$SLICE"; then mv "$ud/$SLICE.new" "$ud/$SLICE"; systemctl --user daemon-reload; else rm -f "$ud/$SLICE.new"; fi
+}
+
+status() {
+  ( exec 9>"$LOCK"; flock -x 9; valid "$LEDGER"; valid "$QUEUE" )
+  local avail used slice_cur b p st u gb lab
+  avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
+  used=$(awk -F'|' '{s += $5} END {print s + 0}' "$LEDGER"); local leg; leg=$(legacy_gb)
+  slice_cur=$( [ -r "$CGBASE/memory.current" ] && awk '{printf "%.1f", $1/1073741824}' "$CGBASE/memory.current" || echo 0)
+  echo "host $HOST: total ${TOTAL} GB, MemAvailable ${avail} GB, memory PSI full avg60 $(psi_full)%"
+  echo "budget ${BUDGET_GB} GB (hard cap on $SLICE), host reserve ${HOST_RESERVE_GB} GB; reserved ${used} GB (+ ${leg} GB in EXTRA_LEDGER); slice in use ${slice_cur} GB"
+  echo "running:"; while IFS='|' read -r b p st u gb lab; do echo "  $lab  cap ${gb} GB  now $(unit_cur_gb "$u") GB  (pid $p, $u)"; done < "$LEDGER"
+  echo "queued:";  while IFS='|' read -r b p st u gb lab; do echo "  $lab  wants ${gb} GB  (pid $p)"; done < "$QUEUE"
+}
+
+# returns 0 when admitted (ledger line written, queue ticket removed)
+try_admit() {
+  local me=$1 want=$2 out
+  out=$(
+    exec 9>"$LOCK"; flock -x 9
+    valid "$LEDGER"; valid "$QUEUE"
+    head=$(head -1 "$QUEUE")
+    [ "$head" != "$me" ] && { echo "queued behind ${head##*|}"; exit 1; }
+    used=$(awk -F'|' '{s += $5} END {print s + 0}' "$LEDGER")
+    used=$(( used + $(legacy_gb) ))
+    # memory admitted jobs have reserved but not yet touched (not-yet-started scopes count in full)
+    pend=0
+    while IFS='|' read -r b p st u g lab; do
+      c=$(unit_cur_gb "$u"); [ -z "$c" ] && c=0
+      pend=$(awk -v p="$pend" -v g="$g" -v c="$c" 'BEGIN {d = g - c; print p + (d > 0 ? d : 0)}')
+    done < "$LEDGER"
+    avail=$(awk '/MemAvailable/ {print $2/1048576}' /proc/meminfo)
+    psi=$(psi_full)
+    if [ $(( used + want )) -gt "$BUDGET_GB" ]; then echo "budget: reserved ${used}+${want} > ${BUDGET_GB} GB"; exit 1; fi
+    if awk -v a="$avail" -v p="$pend" -v r="$HOST_RESERVE_GB" -v g="$want" 'BEGIN {exit !(a - p - r < g)}'; then
+      echo "memory: available ${avail%.*} - pending ${pend%.*} - reserve ${HOST_RESERVE_GB} < ${want} GB"; exit 1; fi
+    if awk -v x="$psi" -v m="$PSI_FULL_MAX" 'BEGIN {exit !(x >= m)}'; then echo "pressure: PSI full avg60 ${psi}%"; exit 1; fi
+    echo "$me" | awk -F'|' -v OFS='|' -v g="$want" '{$5 = g; print}' >> "$LEDGER"
+    grep -vxF "$me" "$QUEUE" > "$QUEUE.tmp"; mv "$QUEUE.tmp" "$QUEUE"
+    echo admitted
+  )
+  local rc=$?; REASON=$out; return $rc
+}
+
+run() {
+  local retry_gb=0
+  [ "${1:-}" = "--retry-gb" ] && { retry_gb=$2; shift 2; }
+  [ $# -ge 2 ] || { usage >&2; exit 2; }
+  local gb=$1 label=$2; shift 2; [ "${1:-}" = "--" ] && shift
+  [ $# -gt 0 ] || { echo "memsafe: no command" >&2; exit 2; }
+  [[ "$gb" =~ ^[0-9]+$ ]] || { echo "memsafe: GB must be an integer" >&2; exit 2; }
+  [[ "$retry_gb" =~ ^[0-9]+$ ]] || { echo "memsafe: --retry-gb must be an integer" >&2; exit 2; }
+  [ -n "${label:-}" ] || { echo "memsafe: LABEL missing" >&2; exit 2; }
+  if [ "$gb" -gt "$BUDGET_GB" ]; then echo "memsafe: $label asks ${gb} GB > budget ${BUDGET_GB} GB" >&2; exit 2; fi
+  setup
+  local safe; safe=$(echo "$label" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-60)
+  local attempt=1 cap=$gb rc result
+  while true; do
+    local unit="memsafe-${safe}-$$-${attempt}.scope"
+    local me; me="$BOOT|$$|$(starttime $$)|$unit|$cap|$label"
+    ( exec 9>"$LOCK"; flock -x 9; echo "$me" >> "$QUEUE" )
+    # shellcheck disable=SC2064  # paths and pid are fixed now, on purpose
+    trap "( exec 9>'$LOCK'; flock -x 9; for f in '$LEDGER' '$QUEUE'; do grep -vF '|$$|' \"\$f\" > \"\$f.tmp\"; mv \"\$f.tmp\" \"\$f\"; done )" EXIT
+    trap 'exit 143' INT TERM HUP
+    local t0; t0=$(date +%s); local last=""
+    until try_admit "$me" "$cap"; do
+      [ "${REASON%%:*}" != "$last" ] && { echo "$(date -Is) memsafe wait $label (${cap} GB): $REASON" >> "$DIR/events.log"; last=${REASON%%:*}; }
+      sleep "$POLL_S" & wait $!
+    done
+    local waited=$(( $(date +%s) - t0 )) start; start=$(date -Is)
+    echo "$start memsafe start $label (${cap} GB, waited ${waited}s)" >> "$DIR/events.log"
+    local peakf="$DIR/.peak.$$"; rm -f "$peakf"
+    # the inner shell records the scope's own memory.peak on a normal exit; an OOM kill stops the whole scope (no hung pools)
+    systemd-run --user --scope --quiet --unit="$unit" --slice="$SLICE" -p MemoryMax="${cap}G" -p MemorySwapMax=0 \
+      bash -c '"$@"; rc=$?; cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak > "'"$peakf"'" 2>/dev/null; exit $rc' memsafe-inner "$@"
+    rc=$?
+    result=$(systemctl --user show "$unit" -p Result --value 2>/dev/null); [ -z "$result" ] && result=success
+    [ "$rc" -ne 0 ] && [ "$result" = success ] && result=exit-code
+    local peak; peak=$( [ -s "$peakf" ] && awk '{printf "%.1f", $1/1073741824}' "$peakf" || { [ "$result" = oom-kill ] && echo ">=${cap}" || echo NA; })
+    rm -f "$peakf"; systemctl --user reset-failed "$unit" 2>/dev/null
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$(date -Is)" "$label" "$cap" "$result" "$rc" "$peak" "$waited" >> "$JOBS"
+    echo "$(date -Is) memsafe end $label rc=$rc result=$result peak=${peak} GB" >> "$DIR/events.log"
+    ( exec 9>"$LOCK"; flock -x 9; grep -vxF "$me" "$LEDGER" > "$LEDGER.tmp"; mv "$LEDGER.tmp" "$LEDGER" )
+    if [ "$result" = oom-kill ] && [ "$attempt" -eq 1 ] && [ "$retry_gb" -gt "$cap" ]; then
+      [ "$retry_gb" -gt "$BUDGET_GB" ] && { echo "memsafe: retry ${retry_gb} GB > budget" >&2; exit "$rc"; }
+      echo "$(date -Is) memsafe retry $label: verified OOM at ${cap} GB, re-queued at ${retry_gb} GB" >> "$DIR/events.log"
+      cap=$retry_gb; attempt=2; continue
+    fi
+    [ "$result" = oom-kill ] && echo "memsafe: $label killed at its ${cap} GB cap (verified cgroup OOM)" >&2
+    exit "$rc"
+  done
+}
+
+doctor() {
+  local bad=0 uid; uid=$(id -u)
+  ok() { echo "  ok    $*"; }; no() { echo "  FAIL  $*"; bad=1; }; warn() { echo "  warn  $*"; }
+  echo "memsafe $MEMSAFE_VERSION doctor on $HOST"
+  [ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ] && ok "cgroup v2 (unified hierarchy)" || no "cgroup v2 not mounted at /sys/fs/cgroup"
+  for c in systemd-run systemctl flock awk; do command -v "$c" >/dev/null && ok "$c found" || no "$c not found"; done
+  systemctl --user show-environment >/dev/null 2>&1 && ok "systemd user session reachable" \
+    || no "no systemd user session (log in via ssh / console, or: sudo loginctl enable-linger $(id -un))"
+  local sc=/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.subtree_control
+  grep -qw memory "$sc" 2>/dev/null && ok "memory controller delegated to the user manager" \
+    || no "memory controller not delegated ($sc); needs systemd >= 244 with Delegate=memory for user@.service"
+  [ -r /proc/pressure/memory ] && ok "memory pressure (PSI) available" || no "/proc/pressure/memory missing (kernel >= 4.20 with PSI)"
+  [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] && ok "linger on (queued jobs survive logout)" \
+    || warn "linger off: jobs stop at logout (sudo loginctl enable-linger $(id -un))"
+  if [ "$bad" -eq 0 ]; then
+    systemd-run --user --scope --quiet -p MemoryMax=64M true 2>/dev/null && ok "test scope with MemoryMax started" || no "systemd-run --user --scope -p MemoryMax failed"
+  fi
+  echo "  info  RAM ${TOTAL} GB, budget ${BUDGET_GB} GB, host reserve ${HOST_RESERVE_GB} GB, state $DIR"
+  [ "$BUDGET_GB" -gt 0 ] || no "budget ${BUDGET_GB} GB: set BUDGET_GB / HOST_RESERVE_GB for this host"
+  [ "$bad" -eq 0 ] && echo "memsafe can run on this host." || echo "memsafe cannot run here until the FAIL lines are fixed."
+  return "$bad"
+}
+
+case "${1:-}" in
+  run) shift; run "$@" ;;
+  status) status ;;
+  log) tail -n "${2:-20}" "$JOBS" | column -t -s $'\t' ;;
+  setup) setup; echo "$SLICE: MemoryMax=${BUDGET_GB}G" ;;
+  doctor) doctor ;;
+  *) echo "memsafe: unknown command '$1'" >&2; usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,26 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches the script version
+        run: |
+          v=$(bin/memsafe version | cut -d' ' -f2)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != script version $v"; exit 1; }
+      - name: Build release files
+        run: |
+          mkdir dist
+          cp bin/memsafe install.sh contrib/host_memory_hardening.sh dist/
+          (cd dist && sha256sum memsafe install.sh host_memory_hardening.sh > SHA256SUMS)
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=$(awk -v v="${GITHUB_REF_NAME#v}" '$0 ~ "^## "v {f=1; next} /^## / {f=0} f' CHANGELOG.md)
+          gh release create "$GITHUB_REF_NAME" dist/* --title "memsafe $GITHUB_REF_NAME" --notes "$notes"

@@ -1,0 +1,43 @@
+# conda-forge recipe draft (submit to github.com/conda-forge/staged-recipes after the v1.0.0 release;
+# fill sha256 from the release tarball: curl -sL <url> | sha256sum)
+{% set name = "memsafe" %}
+{% set version = "1.0.0" %}
+
+package:
+  name: {{ name }}
+  version: {{ version }}
+
+source:
+  url: https://github.com/oncologylab/memsafe/archive/refs/tags/v{{ version }}.tar.gz
+  sha256: FILL_AFTER_RELEASE
+
+build:
+  number: 0
+  noarch: generic
+  script:
+    - mkdir -p $PREFIX/bin
+    - install -m 755 bin/memsafe $PREFIX/bin/memsafe
+
+requirements:
+  run:
+    - __linux
+    - bash
+
+test:
+  commands:
+    - memsafe version
+    - memsafe help
+
+about:
+  home: https://github.com/oncologylab/memsafe
+  summary: Memory-safe job queue for a shared Linux server (cgroup v2 + systemd, no root)
+  description: |
+    memsafe queues heavy jobs until their memory fits a host budget, runs each in its own cgroup with a hard
+    memory cap, verifies out-of-memory kills and can rerun a killed job once with a larger cap.
+  license: MIT
+  license_file: LICENSE
+  dev_url: https://github.com/oncologylab/memsafe
+
+extra:
+  recipe-maintainers:
+    - FILL_GITHUB_LOGIN
