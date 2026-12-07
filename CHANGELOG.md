@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1 (2026-12-07)
+
+- Default budget and host reserve scale with RAM, so memsafe runs on small machines: reserve = RAM / 6 within
+  2-24 GB, budget = the larger of 85% of RAM - 16 GB and 70% of RAM. Hosts with >= 144 GB keep the 1.0.0 values;
+  on smaller hosts 1.0.0 gave too small or negative budgets (-4 GB on a 15 GB machine).
+
 ## 1.0.0 (2026-12-07)
 
 First public release of the tool used on the lab's servers since 2026-11-06.

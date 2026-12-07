@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/oncologylab/memsafe/main/install.sh
 ```
 
 This puts the `memsafe` script in `~/.local/bin` and runs `memsafe doctor`.
-Options: `bash -s -- --version v1.0.0` (a given release), `--prefix /path/bin` (another folder).
+Options: `bash -s -- --version v1.0.1` (a given release), `--prefix /path/bin` (another folder).
 
 Other ways:
 
@@ -77,8 +77,8 @@ Settings come from environment variables or `KEY=value` lines in `$MEMSAFE_DIR/c
 
 | Key | Default | Meaning |
 |---|---|---|
-| `BUDGET_GB` | 85% of RAM - 16 GB | total GB for all memsafe jobs (also the slice's hard cap) |
-| `HOST_RESERVE_GB` | 24 | GB always left free for the host and interactive work |
+| `BUDGET_GB` | larger of 85% of RAM - 16 GB and 70% of RAM | total GB for all memsafe jobs (also the slice's hard cap) |
+| `HOST_RESERVE_GB` | RAM / 6, within 2-24 GB | GB always left free for the host and interactive work |
 | `PSI_FULL_MAX` | 5 | start no job while memory PSI `full avg60` >= this % |
 | `POLL_S` | 30 | seconds between admission checks |
 | `MEMSAFE_SLICE` | `memsafe.slice` | slice name |
