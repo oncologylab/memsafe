@@ -1,7 +1,7 @@
-# conda-forge recipe draft (submit to github.com/conda-forge/staged-recipes after the v1.0.1 release;
+# conda-forge recipe draft (submit to github.com/conda-forge/staged-recipes after the v1.0.2 release;
 # fill sha256 from the release tarball: curl -sL <url> | sha256sum)
 {% set name = "memsafe" %}
-{% set version = "1.0.1" %}
+{% set version = "1.0.2" %}
 
 package:
   name: {{ name }}

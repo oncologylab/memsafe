@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2 (2026-12-07)
+
+- Out-of-memory kills are also recognised on systemd < 250 (Ubuntu 22.04, Debian 11, RHEL 9), which do not report
+  `Result=oom-kill` for scopes: memsafe reads the kernel's `oom_kill` count of the job's cgroup. Before, such kills
+  were logged as `exit-code` and `--retry-gb` did not rerun them.
+
 ## 1.0.1 (2026-12-07)
 
 - Default budget and host reserve scale with RAM, so memsafe runs on small machines: reserve = RAM / 6 within

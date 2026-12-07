@@ -15,7 +15,7 @@
 # are both gone, and after a reboot (boot id). Processes started without memsafe are not controlled - host-level
 # protection (earlyoom / user.slice cap, see contrib/host_memory_hardening.sh) covers those.
 set -uo pipefail
-MEMSAFE_VERSION=1.0.1
+MEMSAFE_VERSION=1.0.2
 
 usage() {
   cat <<'USAGE'
@@ -164,14 +164,18 @@ run() {
     local waited=$(( $(date +%s) - t0 )) start; start=$(date -Is)
     echo "$start memsafe start $label (${cap} GB, waited ${waited}s)" >> "$DIR/events.log"
     local peakf="$DIR/.peak.$$"; rm -f "$peakf"
-    # the inner shell records the scope's own memory.peak on a normal exit; an OOM kill stops the whole scope (no hung pools)
+    # the inner shell records the scope's memory.peak and oom_kill count when it survives; with systemd >= 250 an OOM kill
+    # stops the whole scope (no hung pools) and systemd reports Result=oom-kill
     systemd-run --user --scope --quiet --unit="$unit" --slice="$SLICE" -p MemoryMax="${cap}G" -p MemorySwapMax=0 \
-      bash -c '"$@"; rc=$?; cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak > "'"$peakf"'" 2>/dev/null; exit $rc' memsafe-inner "$@"
+      bash -c '"$@"; rc=$?; cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); cat "$cg/memory.peak" > "'"$peakf"'" 2>/dev/null
+               awk '"'"'$1 == "oom_kill" {print $2}'"'"' "$cg/memory.events" > "'"$peakf"'.oom" 2>/dev/null; exit $rc' memsafe-inner "$@"
     rc=$?
     result=$(systemctl --user show "$unit" -p Result --value 2>/dev/null); [ -z "$result" ] && result=success
+    # systemd < 250 does not report oom-kill for scopes: fall back to the kernel's oom_kill count of the job's cgroup
+    [ "$result" != oom-kill ] && [ "$(cat "$peakf.oom" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null && result=oom-kill
     [ "$rc" -ne 0 ] && [ "$result" = success ] && result=exit-code
     local peak; peak=$( [ -s "$peakf" ] && awk '{printf "%.1f", $1/1073741824}' "$peakf" || { [ "$result" = oom-kill ] && echo ">=${cap}" || echo NA; })
-    rm -f "$peakf"; systemctl --user reset-failed "$unit" 2>/dev/null
+    rm -f "$peakf" "$peakf.oom"; systemctl --user reset-failed "$unit" 2>/dev/null
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$(date -Is)" "$label" "$cap" "$result" "$rc" "$peak" "$waited" >> "$JOBS"
     echo "$(date -Is) memsafe end $label rc=$rc result=$result peak=${peak} GB" >> "$DIR/events.log"
     ( exec 9>"$LOCK"; flock -x 9; grep -vxF "$me" "$LEDGER" > "$LEDGER.tmp"; mv "$LEDGER.tmp" "$LEDGER" )

@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/oncologylab/memsafe/main/install.sh
 ```
 
 This puts the `memsafe` script in `~/.local/bin` and runs `memsafe doctor`.
-Options: `bash -s -- --version v1.0.1` (a given release), `--prefix /path/bin` (another folder).
+Options: `bash -s -- --version v1.0.2` (a given release), `--prefix /path/bin` (another folder).
 
 Other ways:
 
