@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/oncologylab/memsafe/main/install.sh
 ```
 
 This puts the `memsafe` script in `~/.local/bin` and runs `memsafe doctor`.
-Options: `bash -s -- --version v1.0.2` (a given release), `--prefix /path/bin` (another folder).
+Options: `bash -s -- --version v1.1.0` (a given release), `--prefix /path/bin` (another folder).
 
 Other ways:
 
@@ -67,6 +67,29 @@ Choose GB from a measured peak plus 10-15% (`memsafe log` shows the peak of earl
 `memsafe run` blocks until the job ends and returns its exit code, so it drops into shell loops, Makefiles,
 Snakemake / Nextflow rules or `nohup ... &`.
 
+### Run folders
+
+Every job runs in its own folder `~/memsafe/runs/<date-time>_<label>_<pid>/` on the host where it runs, so scratch files
+never scatter over the home folder:
+
+| File | Content |
+|---|---|
+| `cmd.txt` | the command, shell-quoted, with the folder it started in |
+| `run.log` | a copy of the job's stdout and stderr (first 100 MB of each; the caller still gets the full streams) |
+| `meta.tsv` | label, host, launch folder, queue / start / end time, cap, result, exit code, peak GB, attempts |
+| `tmp/` | `TMPDIR` for the job |
+
+The command starts inside its run folder and sees `MEMSAFE_RUN_DIR`; give files outside it as absolute paths.
+`--cwd DIR` starts the command in `DIR` instead (log, record and `tmp/` stay in the run folder).
+
+```bash
+memsafe run 8 sort_bed -- sort -k1,1 -k2,2n /data/peaks.bed -o /data/peaks.sorted.bed
+memsafe run --cwd /data/project 8 make_report -- make report   # a job that needs its project folder
+memsafe runs 20                                              # last 20 run folders: result, peak, size
+memsafe clean 14                                             # list finished run folders older than 14 days
+memsafe clean 14 --yes                                       # delete them (only folders memsafe made)
+```
+
 Stop a job with `kill <pid of its memsafe run>` (a queued job leaves the queue at once) or
 `systemctl --user stop <scope>` (the scope name is shown by `memsafe status`).
 
@@ -83,9 +106,11 @@ Settings come from environment variables or `KEY=value` lines in `$MEMSAFE_DIR/c
 | `POLL_S` | 30 | seconds between admission checks |
 | `MEMSAFE_SLICE` | `memsafe.slice` | slice name |
 | `EXTRA_LEDGER` | none | `pid:label:gb` file of another wrapper whose live jobs also count as reserved |
+| `RUNS` | `~/memsafe/runs` | parent folder of the per-job run folders |
+| `LOG_MAX_MB` | 100 | MB of each of stdout / stderr copied into `run.log` |
 
-Environment variables `MEMSAFE_BUDGET_GB`, `MEMSAFE_HOST_RESERVE_GB`, `MEMSAFE_PSI_FULL_MAX` and `MEMSAFE_POLL`
-override the config file. Run `memsafe setup` after changing the budget.
+Environment variables `MEMSAFE_BUDGET_GB`, `MEMSAFE_HOST_RESERVE_GB`, `MEMSAFE_PSI_FULL_MAX`, `MEMSAFE_POLL`,
+`MEMSAFE_RUNS` and `MEMSAFE_LOG_MAX_MB` override the config file. Run `memsafe setup` after changing the budget.
 
 The queue is per user and per host: it controls the jobs started through memsafe by one account. On a server
 shared by several accounts, each account's budget should leave room for the others, and

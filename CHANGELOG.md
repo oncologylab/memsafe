@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0 (2026-12-11)
+
+- Run folders: every `memsafe run` job runs in its own folder `RUNS/<date-time>_<label>_<pid>/` (default
+  `~/memsafe/runs`) with `cmd.txt`, `run.log` (copy of stdout + stderr, first `LOG_MAX_MB` = 100 MB of each),
+  `meta.tsv` (times, cap, result, exit code, peak GB, attempts) and `tmp/` as `TMPDIR`; the job sees `MEMSAFE_RUN_DIR`.
+- The command starts inside its run folder, so scratch files no longer scatter over the host. `--cwd DIR` starts it in
+  `DIR` instead. **Behaviour change:** commands that used relative paths from the launch folder need absolute paths or
+  `--cwd "$PWD"`.
+- New `memsafe runs [N]` (recent run folders with result, peak and size) and `memsafe clean [DAYS] [--yes]` (deletes
+  finished run folders older than DAYS, default 14; only folders memsafe made; lists them without `--yes`).
+
 ## 1.0.2 (2026-12-07)
 
 - Out-of-memory kills are also recognised on systemd < 250 (Ubuntu 22.04, Debian 11, RHEL 9), which do not report

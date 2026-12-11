@@ -14,17 +14,26 @@
 # larger cap, and the retry goes back through the admission queue. Reservations are cleaned when the wrapper and its scope
 # are both gone, and after a reboot (boot id). Processes started without memsafe are not controlled - host-level
 # protection (earlyoom / user.slice cap, see contrib/host_memory_hardening.sh) covers those.
+# Run folders (1.1.0): every job runs inside its own folder RUNS/<date-time>_<label>_<pid>/ (default ~/memsafe/runs on each
+# host) holding cmd.txt, run.log (a copy of the job's stdout + stderr), meta.tsv and tmp/ (TMPDIR); the job starts there
+# (--cwd DIR is the explicit exception), so scratch files never scatter over the host. 'memsafe clean' removes old ones.
 set -uo pipefail
-MEMSAFE_VERSION=1.0.2
+MEMSAFE_VERSION=1.1.0
 
 usage() {
   cat <<'USAGE'
 memsafe - memory-safe job queue for a shared Linux host (no root needed)
 
 Usage:
-  memsafe run [--retry-gb G2] GB LABEL -- command [args...]
-                       queue COMMAND until GB fits the budget, then run it in its own cgroup capped at GB
-                       (--retry-gb: rerun once at G2 GB after a verified out-of-memory kill)
+  memsafe run [--retry-gb G2] [--cwd DIR] GB LABEL -- command [args...]
+                       queue COMMAND until GB fits the budget, then run it in its own cgroup capped at GB, inside its
+                       run folder RUNS/<date-time>_<label>_<pid>/ (cmd.txt, run.log, meta.tsv, tmp/ = TMPDIR;
+                       the job sees MEMSAFE_RUN_DIR). Use absolute paths for files outside the run folder.
+                       (--retry-gb: rerun once at G2 GB after a verified out-of-memory kill;
+                        --cwd: start the command in DIR instead; log, meta and tmp/ stay in the run folder)
+  memsafe runs [N]     last N run folders (default 20) with label, result and size
+  memsafe clean [DAYS] [--yes]
+                       delete finished run folders older than DAYS (default 14); lists them unless --yes
   memsafe status       budget, reservations, running and queued jobs, host memory and pressure
   memsafe log [N]      last N finished jobs (result, exit code, peak GB, wait)
   memsafe doctor       check that this host supports memsafe (cgroup v2, systemd user session, ...)
@@ -33,13 +42,15 @@ Usage:
 
 Configuration (environment, or KEY=value lines in $MEMSAFE_DIR/config):
   MEMSAFE_DIR              state folder (default ~/.memsafe/<short hostname>)
+  RUNS                     run folders (default ~/memsafe/runs); every job runs in its own folder under it
+  LOG_MAX_MB               MB of each of stdout / stderr copied into a run folder's run.log (default 100)
   BUDGET_GB                total GB for all memsafe jobs (default: larger of 85% of RAM - 16 GB and 70% of RAM)
   HOST_RESERVE_GB          GB always left free for the host (default RAM / 6, within 2-24 GB)
   PSI_FULL_MAX             start no job while memory PSI full avg60 >= this % (default 5)
   POLL_S                   seconds between admission checks (default 30)
   MEMSAFE_SLICE            slice name (default memsafe.slice)
   EXTRA_LEDGER             optional pid:label:gb file of another wrapper whose live jobs also count as reserved
-Environment variables MEMSAFE_BUDGET_GB, MEMSAFE_HOST_RESERVE_GB, MEMSAFE_PSI_FULL_MAX, MEMSAFE_POLL override the config.
+Environment variables MEMSAFE_BUDGET_GB, MEMSAFE_HOST_RESERVE_GB, MEMSAFE_PSI_FULL_MAX, MEMSAFE_POLL, MEMSAFE_RUNS, MEMSAFE_LOG_MAX_MB override the config.
 USAGE
 }
 case "${1:-}" in
@@ -60,6 +71,8 @@ BUDGET_GB=${MEMSAFE_BUDGET_GB:-${BUDGET_GB:-$_bud}}
 PSI_FULL_MAX=${MEMSAFE_PSI_FULL_MAX:-${PSI_FULL_MAX:-5}}
 POLL_S=${MEMSAFE_POLL:-${POLL_S:-30}}
 SLICE=${MEMSAFE_SLICE:-memsafe.slice}
+RUNS=${MEMSAFE_RUNS:-${RUNS:-$HOME/memsafe/runs}}
+LOG_MAX_MB=${MEMSAFE_LOG_MAX_MB:-${LOG_MAX_MB:-100}}
 LEDGER=$DIR/ledger; QUEUE=$DIR/queue; LOCK=$DIR/lock; JOBS=$DIR/jobs.tsv
 touch "$LEDGER" "$QUEUE"
 [ -s "$JOBS" ] || printf 'start\tend\tlabel\tcap_gb\tresult\trc\tpeak_gb\twaited_s\n' > "$JOBS"
@@ -137,8 +150,13 @@ try_admit() {
 }
 
 run() {
-  local retry_gb=0
-  [ "${1:-}" = "--retry-gb" ] && { retry_gb=$2; shift 2; }
+  local retry_gb=0 cwd=""
+  while :; do case "${1:-}" in
+    --retry-gb) retry_gb=${2:-}; shift 2 ;;
+    --cwd) cwd=${2:-}; shift 2 ;;
+    *) break ;;
+  esac; done
+  if [ -n "$cwd" ]; then [ -d "$cwd" ] || { echo "memsafe: --cwd $cwd is not a folder" >&2; exit 2; }; cwd=$(cd "$cwd" && pwd); fi
   [ $# -ge 2 ] || { usage >&2; exit 2; }
   local gb=$1 label=$2; shift 2; [ "${1:-}" = "--" ] && shift
   [ $# -gt 0 ] || { echo "memsafe: no command" >&2; exit 2; }
@@ -149,6 +167,12 @@ run() {
   setup
   local safe; safe=$(echo "$label" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-60)
   local attempt=1 cap=$gb rc result
+  # run folder: created before queueing, so a waiting job is visible in 'memsafe runs'
+  local rd; rd="$RUNS/$(date +%Y%m%d-%H%M%S)_${safe}_$$"
+  mkdir -p "$rd/tmp" || { echo "memsafe: cannot create run folder $rd" >&2; exit 2; }
+  : > "$rd/.memsafe_run"
+  { printf 'cd %q &&' "${cwd:-$rd}"; printf ' %q' "$@"; echo; } > "$rd/cmd.txt"
+  printf 'label\t%s\nhost\t%s\nlaunched_from\t%s\ncwd\t%s\nqueued\t%s\n' "$label" "$HOST" "$PWD" "${cwd:-$rd}" "$(date -Is)" > "$rd/meta.tsv"
   while true; do
     local unit="memsafe-${safe}-$$-${attempt}.scope"
     local me; me="$BOOT|$$|$(starttime $$)|$unit|$cap|$label"
@@ -166,8 +190,15 @@ run() {
     local peakf="$DIR/.peak.$$"; rm -f "$peakf"
     # the inner shell records the scope's memory.peak and oom_kill count when it survives; with systemd >= 250 an OOM kill
     # stops the whole scope (no hung pools) and systemd reports Result=oom-kill
+    printf 'attempt\t%s\ncap_gb\t%s\nstart\t%s\n' "$attempt" "$cap" "$start" >> "$rd/meta.tsv"
+    [ "$attempt" -gt 1 ] && echo "=== memsafe attempt $attempt at ${cap} GB ($start) ===" >> "$rd/run.log"
+    # stdout / stderr go to the caller unchanged; the first LOG_MAX_MB of each is copied into run.log (a job that streams data
+    # to stdout, e.g. 'tool > big.sam', never doubles its data on disk)
+    MEMSAFE_RUN_DIR=$rd TMPDIR=$rd/tmp MEMSAFE_CWD=${cwd:-$rd} MEMSAFE_LOG=$rd/run.log MEMSAFE_LOG_MAX=$(( LOG_MAX_MB * 1048576 )) \
     systemd-run --user --scope --quiet --unit="$unit" --slice="$SLICE" -p MemoryMax="${cap}G" -p MemorySwapMax=0 \
-      bash -c '"$@"; rc=$?; cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); cat "$cg/memory.peak" > "'"$peakf"'" 2>/dev/null
+      bash -c 'cd "$MEMSAFE_CWD" || exit 2; unset MEMSAFE_CWD
+               "$@" > >(tee -p >(head -c "$MEMSAFE_LOG_MAX" >> "$MEMSAFE_LOG")) 2> >(tee -p >(head -c "$MEMSAFE_LOG_MAX" >> "$MEMSAFE_LOG") >&2); rc=$?; wait
+               cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); cat "$cg/memory.peak" > "'"$peakf"'" 2>/dev/null
                awk '"'"'$1 == "oom_kill" {print $2}'"'"' "$cg/memory.events" > "'"$peakf"'.oom" 2>/dev/null; exit $rc' memsafe-inner "$@"
     rc=$?
     result=$(systemctl --user show "$unit" -p Result --value 2>/dev/null); [ -z "$result" ] && result=success
@@ -178,6 +209,7 @@ run() {
     rm -f "$peakf" "$peakf.oom"; systemctl --user reset-failed "$unit" 2>/dev/null
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$(date -Is)" "$label" "$cap" "$result" "$rc" "$peak" "$waited" >> "$JOBS"
     echo "$(date -Is) memsafe end $label rc=$rc result=$result peak=${peak} GB" >> "$DIR/events.log"
+    printf 'end\t%s\nresult\t%s\nrc\t%s\npeak_gb\t%s\nwaited_s\t%s\n' "$(date -Is)" "$result" "$rc" "$peak" "$waited" >> "$rd/meta.tsv"
     ( exec 9>"$LOCK"; flock -x 9; grep -vxF "$me" "$LEDGER" > "$LEDGER.tmp"; mv "$LEDGER.tmp" "$LEDGER" )
     if [ "$result" = oom-kill ] && [ "$attempt" -eq 1 ] && [ "$retry_gb" -gt "$cap" ]; then
       [ "$retry_gb" -gt "$BUDGET_GB" ] && { echo "memsafe: retry ${retry_gb} GB > budget" >&2; exit "$rc"; }
@@ -187,6 +219,29 @@ run() {
     [ "$result" = oom-kill ] && echo "memsafe: $label killed at its ${cap} GB cap (verified cgroup OOM)" >&2
     exit "$rc"
   done
+}
+
+runs() {  # last N run folders: start, label, result, size
+  local n=${1:-20} d
+  [ -d "$RUNS" ] || { echo "no run folders yet ($RUNS)"; return 0; }
+  printf 'folder\tresult\tpeak_gb\tsize\n'
+  for d in $(ls -1d "$RUNS"/*/ 2>/dev/null | tail -n "$n"); do
+    [ -f "$d/.memsafe_run" ] || continue
+    printf '%s\t%s\t%s\t%s\n' "$(basename "$d")" "$(awk -F'\t' '$1=="result"{r=$2} END{print r=="" ? "running/queued" : r}' "$d/meta.tsv")" \
+      "$(awk -F'\t' '$1=="peak_gb"{p=$2} END{print p=="" ? "-" : p}' "$d/meta.tsv")" "$(du -sh "$d" 2>/dev/null | cut -f1)"
+  done | column -t -s $'\t'
+}
+
+clean() {  # finished run folders (meta has a result line) older than DAYS; only folders memsafe made (.memsafe_run marker)
+  local days=14 yes=0 a d n=0
+  for a in "$@"; do case "$a" in --yes) yes=1 ;; *[!0-9]*) echo "memsafe clean: DAYS must be an integer" >&2; return 2 ;; *) days=$a ;; esac; done
+  [ -d "$RUNS" ] || return 0
+  while IFS= read -r d; do
+    [ -f "$d/.memsafe_run" ] && grep -q $'^result\t' "$d/meta.tsv" 2>/dev/null || continue
+    n=$((n + 1))
+    if [ "$yes" -eq 1 ]; then rm -rf -- "$d" && echo "removed $d"; else echo "would remove $d ($(du -sh "$d" | cut -f1))"; fi
+  done < <(find "$RUNS" -mindepth 1 -maxdepth 1 -type d -mtime +"$days")
+  [ "$yes" -eq 1 ] || echo "$n finished run folder(s) older than $days days; rerun with --yes to delete them"
 }
 
 doctor() {
@@ -206,7 +261,7 @@ doctor() {
   if [ "$bad" -eq 0 ]; then
     systemd-run --user --scope --quiet -p MemoryMax=64M true 2>/dev/null && ok "test scope with MemoryMax started" || no "systemd-run --user --scope -p MemoryMax failed"
   fi
-  echo "  info  RAM ${TOTAL} GB, budget ${BUDGET_GB} GB, host reserve ${HOST_RESERVE_GB} GB, state $DIR"
+  echo "  info  RAM ${TOTAL} GB, budget ${BUDGET_GB} GB, host reserve ${HOST_RESERVE_GB} GB, state $DIR, run folders $RUNS"
   [ "$BUDGET_GB" -gt 0 ] || no "budget ${BUDGET_GB} GB: set BUDGET_GB / HOST_RESERVE_GB for this host"
   [ "$bad" -eq 0 ] && echo "memsafe can run on this host." || echo "memsafe cannot run here until the FAIL lines are fixed."
   return "$bad"
@@ -216,6 +271,8 @@ case "${1:-}" in
   run) shift; run "$@" ;;
   status) status ;;
   log) tail -n "${2:-20}" "$JOBS" | column -t -s $'\t' ;;
+  runs) runs "${2:-20}" ;;
+  clean) shift; clean "$@" ;;
   setup) setup; echo "$SLICE: MemoryMax=${BUDGET_GB}G" ;;
   doctor) doctor ;;
   *) echo "memsafe: unknown command '$1'" >&2; usage >&2; exit 2 ;;
