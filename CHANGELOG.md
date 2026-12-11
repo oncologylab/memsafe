@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1 (2026-12-11)
+
+- Labels no longer end in a stray `_` in run folder and scope names (`echo` added a newline that was sanitised to `_`).
+
 ## 1.1.0 (2026-12-11)
 
 - Run folders: every `memsafe run` job runs in its own folder `RUNS/<date-time>_<label>_<pid>/` (default

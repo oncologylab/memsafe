@@ -71,6 +71,7 @@ check "stdout passes through in full; run.log copy capped" '[ "$n" -eq 3000000 ]
 "$MS" run --retry-gb 2 1 t_retry2 -- bash -c "$(alloc 1.5)" 2>/dev/null; rd=$(lastrun t_retry2)
 check "retry keeps one run folder with both attempts" '[ "$(grep -c "^attempt" "$rd/meta.tsv")" -eq 2 ] && [ "$(awk -F"\t" "\$1==\"result\"{r=\$2} END{print r}" "$rd/meta.tsv")" = success ]'
 "$MS" runs 50 | grep -q t_dir; check "runs lists run folders" '[ $? -eq 0 ]'
+check "run folder name has no stray underscore" 'ls -1d "$MEMSAFE_RUNS"/*_t_cwd_[0-9]*/ >/dev/null 2>&1 && ! ls -1d "$MEMSAFE_RUNS"/*_t_cwd__*/ >/dev/null 2>&1'
 old=$(lastrun t_dir); touch -d '30 days ago' "$old"; mkdir -p "$MEMSAFE_RUNS/not_ours"; touch -d '30 days ago' "$MEMSAFE_RUNS/not_ours"
 "$MS" clean 14 | grep -q "would remove ${old%/}"; dry=$?
 "$MS" clean 14 --yes >/dev/null

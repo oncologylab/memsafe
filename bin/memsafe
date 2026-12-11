@@ -18,7 +18,7 @@
 # host) holding cmd.txt, run.log (a copy of the job's stdout + stderr), meta.tsv and tmp/ (TMPDIR); the job starts there
 # (--cwd DIR is the explicit exception), so scratch files never scatter over the host. 'memsafe clean' removes old ones.
 set -uo pipefail
-MEMSAFE_VERSION=1.1.0
+MEMSAFE_VERSION=1.1.1
 
 usage() {
   cat <<'USAGE'
@@ -165,7 +165,7 @@ run() {
   [ -n "${label:-}" ] || { echo "memsafe: LABEL missing" >&2; exit 2; }
   if [ "$gb" -gt "$BUDGET_GB" ]; then echo "memsafe: $label asks ${gb} GB > budget ${BUDGET_GB} GB" >&2; exit 2; fi
   setup
-  local safe; safe=$(echo "$label" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-60)
+  local safe; safe=$(printf '%s' "$label" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-60)
   local attempt=1 cap=$gb rc result
   # run folder: created before queueing, so a waiting job is visible in 'memsafe runs'
   local rd; rd="$RUNS/$(date +%Y%m%d-%H%M%S)_${safe}_$$"
