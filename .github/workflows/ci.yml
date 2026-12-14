@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck -S warning bin/memsafe install.sh contrib/host_memory_hardening.sh tests/run_tests.sh
+      - run: shellcheck -S warning bin/memsafe install.sh contrib/host_memory_hardening.sh tests/run_tests.sh tests/compat_test.sh
   test:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -17,6 +17,8 @@ jobs:
         os: [ubuntu-24.04, ubuntu-22.04]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tags, for tests/compat_test.sh
       - name: Start a systemd user session for the runner user
         run: |
           sudo loginctl enable-linger "$USER"
@@ -25,4 +27,5 @@ jobs:
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
       - run: bin/memsafe doctor
       - run: bash tests/run_tests.sh
+      - run: bash tests/compat_test.sh
       - run: ./install.sh --local --prefix "$RUNNER_TEMP/bin" && "$RUNNER_TEMP/bin/memsafe" version

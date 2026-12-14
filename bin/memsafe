@@ -3,10 +3,11 @@
 # https://github.com/oncologylab/memsafe   MIT licence
 #
 # Layers
-#   1. FIFO admission queue: a job starts only when (a) every earlier queued job has started, (b) reserved GB + GB <= BUDGET,
-#      (c) MemAvailable - (reserved-but-not-yet-used GB of admitted jobs) - HOST_RESERVE >= GB, and (d) memory pressure is
-#      low (PSI full avg60 < PSI_FULL_MAX %). (c) means "free right now" is never trusted on its own: memory that admitted
-#      jobs will grow into is already spoken for.
+#   1. FIFO admission queue: a job starts only when (a) every earlier queued job of its queue has started, (b) reserved
+#      GB + GB <= BUDGET (and, for jobs that reserve threads, reserved threads + N <= CPU_BUDGET), (c) MemAvailable -
+#      (reserved-but-not-yet-used GB of admitted jobs) - HOST_RESERVE >= GB, and (d) memory pressure is low (PSI full
+#      avg60 < PSI_FULL_MAX %). (c) means "free right now" is never trusted on its own: memory that admitted jobs will
+#      grow into is already spoken for.
 #   2. Per-job cgroup: systemd user scope with MemoryMax=GB, MemorySwapMax=0. An overrun kills that job only.
 #   3. Aggregate cgroup: every job runs inside memsafe.slice with MemoryMax=BUDGET, so even jobs that underestimate their
 #      reservation cannot together take the host down; the kernel kills inside the slice, never outside it.
@@ -17,28 +18,51 @@
 # Run folders (1.1.0): every job runs inside its own folder RUNS/<date-time>_<label>_<pid>/ (default ~/memsafe/runs on each
 # host) holding cmd.txt, run.log (a copy of the job's stdout + stderr), meta.tsv and tmp/ (TMPDIR); the job starts there
 # (--cwd DIR is the explicit exception), so scratch files never scatter over the host. 'memsafe clean' removes old ones.
+# Shared state (1.2.0): ledger / queue lines keep the 1.1.x format, so 1.1.x and 1.2.x wrappers can share one host queue.
+# What 1.2.0 adds per job (threads, queue name, priority, wait reason) lives in side files STATE/info/<pid>_<starttime>;
+# a line without a side file (a 1.1.x wrapper) counts as 0 threads, queue 'default', priority 0.
 set -uo pipefail
-MEMSAFE_VERSION=1.1.1
+MEMSAFE_VERSION=1.2.0
 
 usage() {
   cat <<'USAGE'
 memsafe - memory-safe job queue for a shared Linux host (no root needed)
 
 Usage:
-  memsafe run [--retry-gb G2] [--cwd DIR] GB LABEL -- command [args...]
+  memsafe run [options] GB LABEL -- command [args...]
                        queue COMMAND until GB fits the budget, then run it in its own cgroup capped at GB, inside its
                        run folder RUNS/<date-time>_<label>_<pid>/ (cmd.txt, run.log, meta.tsv, tmp/ = TMPDIR;
                        the job sees MEMSAFE_RUN_DIR). Use absolute paths for files outside the run folder.
-                       (--retry-gb: rerun once at G2 GB after a verified out-of-memory kill;
-                        --cwd: start the command in DIR instead; log, meta and tmp/ stay in the run folder)
+      --retry-gb G2    rerun once at G2 GB after a verified out-of-memory kill
+      --cwd DIR        start the command in DIR instead; log, meta and tmp/ stay in the run folder
+      --threads N      also reserve N CPU threads (admitted only while reserved threads + N <= CPU_BUDGET);
+                       the job sees MEMSAFE_THREADS=N (set the tool's own thread option to it)
+      --queue NAME     wait in queue NAME (default 'default'); FIFO holds within a queue, queues share the budget
+      --priority P     integer, higher starts earlier within its queue (default 0 = plain FIFO)
+      --soft PCT       also set a soft limit MemoryHigh = PCT% of GB (the kernel reclaims / throttles before the hard
+                       cap kills); default SOFT_PCT (0 = off)
+      --after RUN      wait until run RUN has finished (any result) before queueing (repeatable)
+      --after-ok RUN   as --after, but give up (result dependency-failed, exit 2) unless RUN succeeded
+      --on-finish CMD  run CMD (bash -c) after the job, outside its cgroup, with MEMSAFE_RESULT, MEMSAFE_RC,
+                       MEMSAFE_PEAK_GB, MEMSAFE_LABEL, MEMSAFE_RUN_DIR set; output goes to RUN/hook.log
+  memsafe status [--hosts H1,H2]
+                       budget, reservations, running and queued jobs (position, wait, reason), host memory and pressure;
+                       --hosts (or HOSTS in the config) shows several hosts over ssh
+  memsafe wait [--timeout S] RUN...
+                       block until the runs have finished; exit 0 if all succeeded, else the first failing exit code
+  memsafe suggest LABEL
+                       cap suggestion from the peaks of finished jobs with this label (glob * allowed)
   memsafe runs [N]     last N run folders (default 20) with label, result and size
   memsafe clean [DAYS] [--yes]
                        delete finished run folders older than DAYS (default 14); lists them unless --yes
-  memsafe status       budget, reservations, running and queued jobs, host memory and pressure
+  memsafe gc [DAYS] [--yes] [--owner TEXT] [PATH...]
+                       MOVE (never delete) finished run folders older than DAYS, and any PATHs given, into LEGACY
+                       (default ~/memsafe/legacy) with one line each in LEGACY/MOVED.tsv; lists them unless --yes
   memsafe log [N]      last N finished jobs (result, exit code, peak GB, wait)
   memsafe doctor       check that this host supports memsafe (cgroup v2, systemd user session, ...)
   memsafe setup        (re)write the memsafe.slice unit from the budget
   memsafe version      print the version
+RUN is a run folder path, its folder name, or a unique part of the name (e.g. the label).
 
 Configuration (environment, or KEY=value lines in $MEMSAFE_DIR/config):
   MEMSAFE_DIR              state folder (default ~/.memsafe/<short hostname>)
@@ -48,9 +72,16 @@ Configuration (environment, or KEY=value lines in $MEMSAFE_DIR/config):
   HOST_RESERVE_GB          GB always left free for the host (default RAM / 6, within 2-24 GB)
   PSI_FULL_MAX             start no job while memory PSI full avg60 >= this % (default 5)
   POLL_S                   seconds between admission checks (default 30)
+  CPU_BUDGET               threads that jobs started with --threads may reserve together (default: all CPUs)
+  CPU_CAP                  1 = also cap a --threads job's CPU time at N CPUs (CPUQuota); default 0 (reserve only)
+  SOFT_PCT                 default for --soft (default 0 = no soft limit)
+  ON_FINISH                default for --on-finish
+  HOSTS                    comma-separated hosts for 'status --hosts'
+  REMOTE_MEMSAFE           memsafe command on the other hosts (default $HOME/.local/bin/memsafe)
+  LEGACY                   target folder of 'memsafe gc' (default ~/memsafe/legacy)
   MEMSAFE_SLICE            slice name (default memsafe.slice)
   EXTRA_LEDGER             optional pid:label:gb file of another wrapper whose live jobs also count as reserved
-Environment variables MEMSAFE_BUDGET_GB, MEMSAFE_HOST_RESERVE_GB, MEMSAFE_PSI_FULL_MAX, MEMSAFE_POLL, MEMSAFE_RUNS, MEMSAFE_LOG_MAX_MB override the config.
+Environment variables MEMSAFE_<KEY> (e.g. MEMSAFE_BUDGET_GB, MEMSAFE_POLL, MEMSAFE_CPU_BUDGET) override the config.
 USAGE
 }
 case "${1:-}" in
@@ -59,6 +90,7 @@ case "${1:-}" in
 esac
 HOST=$(hostname -s)
 DIR=${MEMSAFE_DIR:-$HOME/.memsafe/$HOST}; mkdir -p "$DIR"
+# shellcheck disable=SC1091  # per-host config, optional
 [ -f "$DIR/config" ] && . "$DIR/config"
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 TOTAL=$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo)
@@ -73,8 +105,16 @@ POLL_S=${MEMSAFE_POLL:-${POLL_S:-30}}
 SLICE=${MEMSAFE_SLICE:-memsafe.slice}
 RUNS=${MEMSAFE_RUNS:-${RUNS:-$HOME/memsafe/runs}}
 LOG_MAX_MB=${MEMSAFE_LOG_MAX_MB:-${LOG_MAX_MB:-100}}
-LEDGER=$DIR/ledger; QUEUE=$DIR/queue; LOCK=$DIR/lock; JOBS=$DIR/jobs.tsv
-touch "$LEDGER" "$QUEUE"
+CPU_BUDGET=${MEMSAFE_CPU_BUDGET:-${CPU_BUDGET:-$(nproc)}}
+CPU_CAP=${MEMSAFE_CPU_CAP:-${CPU_CAP:-0}}
+SOFT_PCT=${MEMSAFE_SOFT_PCT:-${SOFT_PCT:-0}}
+ON_FINISH=${MEMSAFE_ON_FINISH:-${ON_FINISH:-}}
+HOSTS=${MEMSAFE_HOSTS:-${HOSTS:-}}
+# shellcheck disable=SC2016  # $HOME is expanded on the remote host
+REMOTE_MEMSAFE=${MEMSAFE_REMOTE_MEMSAFE:-${REMOTE_MEMSAFE:-'$HOME/.local/bin/memsafe'}}
+LEGACY=${MEMSAFE_LEGACY:-${LEGACY:-$HOME/memsafe/legacy}}
+LEDGER=$DIR/ledger; QUEUE=$DIR/queue; LOCK=$DIR/lock; JOBS=$DIR/jobs.tsv; INFO=$DIR/info
+touch "$LEDGER" "$QUEUE"; mkdir -p "$INFO"
 [ -s "$JOBS" ] || printf 'start\tend\tlabel\tcap_gb\tresult\trc\tpeak_gb\twaited_s\n' > "$JOBS"
 BOOT=$(cat /proc/sys/kernel/random/boot_id)
 CGBASE=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/$SLICE
@@ -87,6 +127,8 @@ EXTRA_LEDGER=${MEMSAFE_EXTRA_LEDGER:-${EXTRA_LEDGER:-}}
 legacy_gb() { local f=$EXTRA_LEDGER; [ -n "$f" ] && [ -f "$f" ] || { echo 0; return; }
   awk -F: '{ if (system("kill -0 " $1 " 2>/dev/null") == 0) s += $3 } END {print s + 0}' "$f"; }
 psi_full() { awk '/^full/ {split($3,a,"="); print a[2]}' /proc/pressure/memory; }
+is_int() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+human_s() { local s=$1; if [ "$s" -ge 3600 ]; then echo "$((s / 3600))h$((s % 3600 / 60))m"; elif [ "$s" -ge 60 ]; then echo "$((s / 60))m"; else echo "${s}s"; fi; }
 
 # ledger / queue line: boot|pid|pid_starttime|unit|gb|label   (queue: same fields; gb of the request)
 valid() {  # keep lines whose wrapper is alive (same pid start time) or whose scope is still running, from this boot
@@ -100,6 +142,46 @@ valid() {  # keep lines whose wrapper is alive (same pid start time) or whose sc
   mv "$tmp" "$f"
 }
 
+# side information of a wrapper (1.2.0): INFO/<pid>_<starttime>, KEY=value lines
+info_get() {  # pid starttime key default
+  local f="$INFO/$1_$2" v=""
+  [ -f "$f" ] && v=$(awk -v k="$3" 'index($0, k "=") == 1 {v = substr($0, length(k) + 2)} END {print v}' "$f")
+  echo "${v:-$4}"
+}
+info_set() {  # pid starttime key value
+  local f="$INFO/$1_$2"
+  { [ -f "$f" ] && grep -v "^$3=" "$f"; echo "$3=$4"; } > "$f.tmp.$$"; mv "$f.tmp.$$" "$f"
+}
+prune_info() {  # under the lock: drop side files whose wrapper has no ledger / queue line
+  local f k
+  for f in "$INFO"/*; do
+    [ -f "$f" ] || continue; k=${f##*/}
+    case $k in *.tmp.*) continue ;; esac
+    grep -qF "|${k%%_*}|${k#*_}|" "$LEDGER" "$QUEUE" || rm -f "$f"
+  done
+}
+line_info() { local b p st rest; IFS='|' read -r b p st rest <<< "$1"; info_get "$p" "$st" "$2" "$3"; }
+queue_head() {  # first queue line of queue $1 (1.1.x lines belong to 'default')
+  local line
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    [ "$(line_info "$line" queue default)" = "$1" ] && { echo "$line"; return; }
+  done < "$QUEUE"
+}
+reserved_threads() { local line s=0 t; while IFS= read -r line; do [ -z "$line" ] && continue; t=$(line_info "$line" threads 0); s=$((s + t)); done < "$LEDGER"; echo "$s"; }
+enqueue() {  # under the lock: priority 0 appends (plain FIFO); higher priority goes before the first lower-priority line
+  local me=$1 prio=$2 line placed=0
+  if [ "$prio" -eq 0 ]; then echo "$me" >> "$QUEUE"; return; fi
+  : > "$QUEUE.tmp"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    if [ "$placed" -eq 0 ] && [ "$(line_info "$line" priority 0)" -lt "$prio" ]; then echo "$me" >> "$QUEUE.tmp"; placed=1; fi
+    echo "$line" >> "$QUEUE.tmp"
+  done < "$QUEUE"
+  [ "$placed" -eq 0 ] && echo "$me" >> "$QUEUE.tmp"
+  mv "$QUEUE.tmp" "$QUEUE"
+}
+
 setup() {
   local ud=$HOME/.config/systemd/user
   mkdir -p "$ud"
@@ -108,25 +190,56 @@ setup() {
   if ! cmp -s "$ud/$SLICE.new" "$ud/$SLICE"; then mv "$ud/$SLICE.new" "$ud/$SLICE"; systemctl --user daemon-reload; else rm -f "$ud/$SLICE.new"; fi
 }
 
-status() {
-  ( exec 9>"$LOCK"; flock -x 9; valid "$LEDGER"; valid "$QUEUE" )
-  local avail used slice_cur b p st u gb lab
+status() {  # built first, written in one piece: 'memsafe status | grep -q ...' under pipefail never sees a broken pipe
+  local out; out=$(status_body); printf '%s\n' "$out"
+}
+status_body() {
+  ( exec 9>"$LOCK"; flock -x 9; valid "$LEDGER"; valid "$QUEUE"; prune_info )
+  local avail used slice_cur b p st u gb lab now pos q t extra
   avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
   used=$(awk -F'|' '{s += $5} END {print s + 0}' "$LEDGER"); local leg; leg=$(legacy_gb)
   slice_cur=$( [ -r "$CGBASE/memory.current" ] && awk '{printf "%.1f", $1/1073741824}' "$CGBASE/memory.current" || echo 0)
+  now=$(date +%s)
+  # the first two lines keep their 1.1.x wording: scripts read "; reserved N GB" from line 2
   echo "host $HOST: total ${TOTAL} GB, MemAvailable ${avail} GB, memory PSI full avg60 $(psi_full)%"
   echo "budget ${BUDGET_GB} GB (hard cap on $SLICE), host reserve ${HOST_RESERVE_GB} GB; reserved ${used} GB (+ ${leg} GB in EXTRA_LEDGER); slice in use ${slice_cur} GB"
-  echo "running:"; while IFS='|' read -r b p st u gb lab; do echo "  $lab  cap ${gb} GB  now $(unit_cur_gb "$u") GB  (pid $p, $u)"; done < "$LEDGER"
-  echo "queued:";  while IFS='|' read -r b p st u gb lab; do echo "  $lab  wants ${gb} GB  (pid $p)"; done < "$QUEUE"
+  echo "cpu: reserved $(reserved_threads) of ${CPU_BUDGET} threads (jobs started with --threads)"
+  echo "running:"
+  while IFS='|' read -r b p st u gb lab; do
+    t=$(info_get "$p" "$st" threads 0); q=$(info_get "$p" "$st" queue default); extra=""
+    [ "$t" -gt 0 ] && extra="  threads $t"; [ "$q" != default ] && extra="$extra  queue $q"
+    echo "  $lab  cap ${gb} GB  now $(unit_cur_gb "$u") GB  (pid $p, $u)$extra"
+  done < "$LEDGER"
+  echo "queued:"
+  declare -A seen=()
+  while IFS='|' read -r b p st u gb lab; do
+    q=$(info_get "$p" "$st" queue default); seen[$q]=$(( ${seen[$q]:-0} + 1 )); pos=${seen[$q]}
+    t=$(info_get "$p" "$st" queued_epoch ""); extra="  #$pos in queue $q"
+    [ -n "$t" ] && extra="$extra, waiting $(human_s $(( now - t )))"
+    t=$(info_get "$p" "$st" priority 0); [ "$t" -ne 0 ] && extra="$extra, priority $t"
+    t=$(info_get "$p" "$st" threads 0); [ "$t" -gt 0 ] && extra="$extra, threads $t"
+    t=$(info_get "$p" "$st" reason ""); [ -n "$t" ] && extra="$extra; $t"
+    echo "  $lab  wants ${gb} GB  (pid $p)$extra"
+  done < "$QUEUE"
+}
+
+status_hosts() {  # status of several hosts; this host locally, the others over ssh (keys only, BatchMode)
+  local h hs; IFS=, read -r -a hs <<< "$1"
+  for h in "${hs[@]}"; do
+    [ -z "$h" ] && continue
+    echo "== $h =="
+    if [ "$h" = "$HOST" ] || [ "$h" = localhost ]; then status
+    else timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=10 "$h" "$REMOTE_MEMSAFE status" 2>&1 || echo "  (no answer from $h: unreachable, or memsafe not at $REMOTE_MEMSAFE)"; fi
+  done
 }
 
 # returns 0 when admitted (ledger line written, queue ticket removed)
 try_admit() {
-  local me=$1 want=$2 out
+  local me=$1 want=$2 threads=$3 q=$4 out
   out=$(
     exec 9>"$LOCK"; flock -x 9
-    valid "$LEDGER"; valid "$QUEUE"
-    head=$(head -1 "$QUEUE")
+    valid "$LEDGER"; valid "$QUEUE"; prune_info
+    head=$(queue_head "$q")
     [ "$head" != "$me" ] && { echo "queued behind ${head##*|}"; exit 1; }
     used=$(awk -F'|' '{s += $5} END {print s + 0}' "$LEDGER")
     used=$(( used + $(legacy_gb) ))
@@ -142,6 +255,10 @@ try_admit() {
     if awk -v a="$avail" -v p="$pend" -v r="$HOST_RESERVE_GB" -v g="$want" 'BEGIN {exit !(a - p - r < g)}'; then
       echo "memory: available ${avail%.*} - pending ${pend%.*} - reserve ${HOST_RESERVE_GB} < ${want} GB"; exit 1; fi
     if awk -v x="$psi" -v m="$PSI_FULL_MAX" 'BEGIN {exit !(x >= m)}'; then echo "pressure: PSI full avg60 ${psi}%"; exit 1; fi
+    if [ "$threads" -gt 0 ]; then
+      ut=$(reserved_threads)
+      if [ $(( ut + threads )) -gt "$CPU_BUDGET" ]; then echo "cpu: reserved ${ut}+${threads} > ${CPU_BUDGET} threads"; exit 1; fi
+    fi
     echo "$me" | awk -F'|' -v OFS='|' -v g="$want" '{$5 = g; print}' >> "$LEDGER"
     grep -vxF "$me" "$QUEUE" > "$QUEUE.tmp"; mv "$QUEUE.tmp" "$QUEUE"
     echo admitted
@@ -149,40 +266,157 @@ try_admit() {
   local rc=$?; REASON=$out; return $rc
 }
 
+meta_last() { awk -F'\t' -v k="$2" '$1 == k {v = $2} END {print v}' "$1/meta.tsv" 2>/dev/null; }
+resolve_run() {  # path, folder name or unique part of a folder name -> run folder path
+  local r=$1 m=()
+  if [ -f "$r/meta.tsv" ]; then (cd "$r" && pwd); return 0; fi
+  [ -f "$RUNS/$r/meta.tsv" ] && { echo "$RUNS/$r"; return 0; }
+  mapfile -t m < <(ls -1d "$RUNS"/*"$r"*/ 2>/dev/null)
+  [ "${#m[@]}" -eq 1 ] && { echo "${m[0]%/}"; return 0; }
+  if [ "${#m[@]}" -gt 1 ]; then echo "memsafe: '$r' matches ${#m[@]} run folders; give the folder name" >&2
+  else echo "memsafe: no run folder '$r' in $RUNS" >&2; fi
+  return 1
+}
+run_state() {  # "running" or "done RESULT RC"; 1.1.x runs have no 'finished' line: their wrapper pid decides
+  local d=$1 pid ps
+  if ! grep -q $'^finished\t' "$d/meta.tsv" 2>/dev/null; then
+    pid=$(meta_last "$d" pid); [ -z "$pid" ] && pid=${d##*_}
+    if [ "$(meta_last "$d" host)" != "$HOST" ]; then
+      grep -q $'^result\t' "$d/meta.tsv" || { echo running; return; }
+    else
+      ps=$(meta_last "$d" pid_start)
+      if kill -0 "$pid" 2>/dev/null && { [ -z "$ps" ] || [ "$(starttime "$pid")" = "$ps" ]; }; then echo running; return; fi
+    fi
+  fi
+  local r; r=$(meta_last "$d" result)
+  echo "done ${r:-lost} $(meta_last "$d" rc | sed 's/^$/NA/')"
+}
+
+wait_runs() {
+  local timeout=0 r d s ds=() rc=0 t0
+  while :; do case "${1:-}" in --timeout) timeout=${2:-}; shift 2 ;; *) break ;; esac; done
+  is_int "$timeout" || { echo "memsafe wait: --timeout must be an integer" >&2; return 2; }
+  [ $# -gt 0 ] || { echo "memsafe wait: no run given" >&2; return 2; }
+  for r in "$@"; do d=$(resolve_run "$r") || return 2; ds+=("$d"); done
+  t0=$(date +%s)
+  for d in "${ds[@]}"; do
+    while s=$(run_state "$d"); [ "$s" = running ]; do
+      if [ "$timeout" -gt 0 ] && [ $(( $(date +%s) - t0 )) -ge "$timeout" ]; then echo "memsafe wait: timeout, $d still running" >&2; return 124; fi
+      sleep "$(( POLL_S < 10 ? POLL_S : 10 ))" & wait $!
+    done
+    local res code; read -r _ res code <<< "$s"; echo "$(basename "$d")  $res  rc=$code"
+    if [ "$rc" -eq 0 ] && [ "$res" != success ]; then if is_int "$code" && [ "$code" -ne 0 ]; then rc=$code; else rc=1; fi; fi
+  done
+  return "$rc"
+}
+
+suggest() {  # cap suggestion from jobs.tsv peaks of one label (glob *)
+  local pat=${1:-}; [ -n "$pat" ] || { echo "memsafe suggest: LABEL missing" >&2; return 2; }
+  local re; re=$(printf '%s' "$pat" | sed 's/[][\.^$+?(){}|/]/\\&/g; s/\*/.*/g')
+  RE="^${re}\$" awk -F'\t' '
+    BEGIN {re = ENVIRON["RE"]}
+    NR > 1 && $3 ~ re {
+      n++; res[$5]++
+      if ($7 ~ /^[0-9.]+$/) { if ($7 > mx) mx = $7; last = last " " $7 }
+      if ($5 == "oom-kill" && $4 > oc) oc = $4
+    }
+    END {
+      if (n == 0) { print "no finished jobs match this label"; exit 1 }
+      base = mx; if (oc * 1.5 > base) base = oc * 1.5
+      s = int(base * 1.15 + 0.999); if (s < 1) s = 1; r = int(s * 1.5 + 0.999)
+      out = ""; for (k in res) out = out " " k " " res[k]
+      printf "%d finished job(s):%s\n", n, out
+      printf "max peak %s GB (memory.peak, includes page cache)%s\n", (mx == "" ? "NA" : mx), (oc ? sprintf("; out-of-memory at caps up to %d GB", oc) : "")
+      n2 = split(last, a, " "); t = ""; for (i = (n2 > 10 ? n2 - 9 : 1); i <= n2; i++) t = t " " a[i]
+      printf "last peaks:%s\n", t
+      printf "suggested: memsafe run --retry-gb %d %d LABEL -- ...\n", r, s
+    }' "$JOBS"
+}
+
 run() {
-  local retry_gb=0 cwd=""
+  local retry_gb=0 cwd="" threads=0 queue=default prio=0 soft=$SOFT_PCT hook=$ON_FINISH after=() after_ok=()
   while :; do case "${1:-}" in
     --retry-gb) retry_gb=${2:-}; shift 2 ;;
     --cwd) cwd=${2:-}; shift 2 ;;
+    --threads) threads=${2:-}; shift 2 ;;
+    --queue) queue=${2:-}; shift 2 ;;
+    --priority) prio=${2:-}; shift 2 ;;
+    --soft) soft=${2:-}; shift 2 ;;
+    --on-finish) hook=${2:-}; shift 2 ;;
+    --after) after+=("${2:-}"); shift 2 ;;
+    --after-ok) after_ok+=("${2:-}"); shift 2 ;;
     *) break ;;
   esac; done
   if [ -n "$cwd" ]; then [ -d "$cwd" ] || { echo "memsafe: --cwd $cwd is not a folder" >&2; exit 2; }; cwd=$(cd "$cwd" && pwd); fi
   [ $# -ge 2 ] || { usage >&2; exit 2; }
   local gb=$1 label=$2; shift 2; [ "${1:-}" = "--" ] && shift
   [ $# -gt 0 ] || { echo "memsafe: no command" >&2; exit 2; }
-  [[ "$gb" =~ ^[0-9]+$ ]] || { echo "memsafe: GB must be an integer" >&2; exit 2; }
-  [[ "$retry_gb" =~ ^[0-9]+$ ]] || { echo "memsafe: --retry-gb must be an integer" >&2; exit 2; }
+  is_int "$gb" || { echo "memsafe: GB must be an integer" >&2; exit 2; }
+  is_int "$retry_gb" || { echo "memsafe: --retry-gb must be an integer" >&2; exit 2; }
+  is_int "$threads" || { echo "memsafe: --threads must be an integer" >&2; exit 2; }
+  [[ "$prio" =~ ^-?[0-9]+$ ]] || { echo "memsafe: --priority must be an integer" >&2; exit 2; }
+  is_int "$soft" && [ "$soft" -le 100 ] || { echo "memsafe: --soft must be a percentage 0-100" >&2; exit 2; }
+  [[ "$queue" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "memsafe: --queue NAME may use letters, digits, _ . - only" >&2; exit 2; }
   [ -n "${label:-}" ] || { echo "memsafe: LABEL missing" >&2; exit 2; }
   if [ "$gb" -gt "$BUDGET_GB" ]; then echo "memsafe: $label asks ${gb} GB > budget ${BUDGET_GB} GB" >&2; exit 2; fi
+  if [ "$threads" -gt "$CPU_BUDGET" ]; then echo "memsafe: $label asks ${threads} threads > CPU budget ${CPU_BUDGET}" >&2; exit 2; fi
+  local deps=() r d
+  for r in "${after[@]}" "${after_ok[@]}"; do d=$(resolve_run "$r") || exit 2; deps+=("$d"); done
   setup
   local safe; safe=$(printf '%s' "$label" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-60)
-  local attempt=1 cap=$gb rc result
+  local attempt=1 cap=$gb rc result peak="NA"
   # run folder: created before queueing, so a waiting job is visible in 'memsafe runs'
   local rd; rd="$RUNS/$(date +%Y%m%d-%H%M%S)_${safe}_$$"
   mkdir -p "$rd/tmp" || { echo "memsafe: cannot create run folder $rd" >&2; exit 2; }
   : > "$rd/.memsafe_run"
   { printf 'cd %q &&' "${cwd:-$rd}"; printf ' %q' "$@"; echo; } > "$rd/cmd.txt"
-  printf 'label\t%s\nhost\t%s\nlaunched_from\t%s\ncwd\t%s\nqueued\t%s\n' "$label" "$HOST" "$PWD" "${cwd:-$rd}" "$(date -Is)" > "$rd/meta.tsv"
+  printf 'label\t%s\nhost\t%s\nlaunched_from\t%s\ncwd\t%s\nqueued\t%s\npid\t%s\npid_start\t%s\nversion\t%s\n' \
+    "$label" "$HOST" "$PWD" "${cwd:-$rd}" "$(date -Is)" "$$" "$(starttime $$)" "$MEMSAFE_VERSION" > "$rd/meta.tsv"
+  [ "$threads" -gt 0 ] && printf 'threads\t%s\n' "$threads" >> "$rd/meta.tsv"
+  [ "$queue" != default ] && printf 'queue\t%s\n' "$queue" >> "$rd/meta.tsv"
+  [ "$prio" -ne 0 ] && printf 'priority\t%s\n' "$prio" >> "$rd/meta.tsv"
+  trap 'exit 143' INT TERM HUP
+
+  finish() {  # last lines of meta.tsv, then the finish hook; 'finished' is written last, so 'memsafe wait' sees the hook done
+    if [ -n "$hook" ]; then
+      ( cd "$rd" && MEMSAFE_RESULT=$result MEMSAFE_RC=$rc MEMSAFE_PEAK_GB=$peak MEMSAFE_LABEL=$label MEMSAFE_RUN_DIR=$rd \
+        timeout 600 bash -c "$hook" ) >> "$rd/hook.log" 2>&1 < /dev/null
+      printf 'hook_rc\t%s\n' "$?" >> "$rd/meta.tsv"
+    fi
+    printf 'finished\t%s\n' "$(date -Is)" >> "$rd/meta.tsv"
+  }
+
+  # dependencies: wait outside the queue (no queue slot held), then check --after-ok results
+  if [ "${#deps[@]}" -gt 0 ]; then
+    local i=0 s
+    for d in "${deps[@]}"; do
+      printf 'after\t%s\n' "$(basename "$d")" >> "$rd/meta.tsv"
+      echo "$(date -Is) memsafe wait $label: after $(basename "$d")" >> "$DIR/events.log"
+      while s=$(run_state "$d"); [ "$s" = running ]; do sleep "$POLL_S" & wait $!; done
+      if [ "$i" -ge "${#after[@]}" ] && [ "$(echo "$s" | cut -d' ' -f2)" != success ]; then
+        echo "memsafe: $label not started: dependency $(basename "$d") ended '${s#done }'" >&2
+        result=dependency-failed; rc=2
+        printf 'result\t%s\nrc\t%s\n' "$result" "$rc" >> "$rd/meta.tsv"; finish; exit 2
+      fi
+      i=$((i + 1))
+    done
+  fi
+
   while true; do
     local unit="memsafe-${safe}-$$-${attempt}.scope"
     local me; me="$BOOT|$$|$(starttime $$)|$unit|$cap|$label"
-    ( exec 9>"$LOCK"; flock -x 9; echo "$me" >> "$QUEUE" )
+    ( exec 9>"$LOCK"; flock -x 9
+      printf 'queue=%s\npriority=%s\nthreads=%s\nqueued_epoch=%s\nrun_dir=%s\n' "$queue" "$prio" "$threads" "$(date +%s)" "$rd" \
+        > "$INFO/$$_$(starttime $$)"
+      enqueue "$me" "$prio" )
     # shellcheck disable=SC2064  # paths and pid are fixed now, on purpose
-    trap "( exec 9>'$LOCK'; flock -x 9; for f in '$LEDGER' '$QUEUE'; do grep -vF '|$$|' \"\$f\" > \"\$f.tmp\"; mv \"\$f.tmp\" \"\$f\"; done )" EXIT
-    trap 'exit 143' INT TERM HUP
+    trap "( exec 9>'$LOCK'; flock -x 9; for f in '$LEDGER' '$QUEUE'; do grep -vF '|$$|' \"\$f\" > \"\$f.tmp\"; mv \"\$f.tmp\" \"\$f\"; done; rm -f '$INFO/$$_'* )" EXIT
     local t0; t0=$(date +%s); local last=""
-    until try_admit "$me" "$cap"; do
-      [ "${REASON%%:*}" != "$last" ] && { echo "$(date -Is) memsafe wait $label (${cap} GB): $REASON" >> "$DIR/events.log"; last=${REASON%%:*}; }
+    until try_admit "$me" "$cap" "$threads" "$queue"; do
+      if [ "${REASON%%:*}" != "$last" ]; then
+        echo "$(date -Is) memsafe wait $label (${cap} GB): $REASON" >> "$DIR/events.log"; last=${REASON%%:*}
+        info_set "$$" "$(starttime $$)" reason "$REASON"
+      fi
       sleep "$POLL_S" & wait $!
     done
     local waited=$(( $(date +%s) - t0 )) start; start=$(date -Is)
@@ -192,11 +426,15 @@ run() {
     # stops the whole scope (no hung pools) and systemd reports Result=oom-kill
     printf 'attempt\t%s\ncap_gb\t%s\nstart\t%s\n' "$attempt" "$cap" "$start" >> "$rd/meta.tsv"
     [ "$attempt" -gt 1 ] && echo "=== memsafe attempt $attempt at ${cap} GB ($start) ===" >> "$rd/run.log"
+    local props=(-p MemoryMax="${cap}G" -p MemorySwapMax=0)
+    [ "$soft" -gt 0 ] && props+=(-p MemoryHigh="$(( cap * 1024 * soft / 100 ))M")
+    [ "$threads" -gt 0 ] && [ "$CPU_CAP" = 1 ] && props+=(-p CPUQuota="$(( threads * 100 ))%")
     # stdout / stderr go to the caller unchanged; the first LOG_MAX_MB of each is copied into run.log (a job that streams data
     # to stdout, e.g. 'tool > big.sam', never doubles its data on disk)
     MEMSAFE_RUN_DIR=$rd TMPDIR=$rd/tmp MEMSAFE_CWD=${cwd:-$rd} MEMSAFE_LOG=$rd/run.log MEMSAFE_LOG_MAX=$(( LOG_MAX_MB * 1048576 )) \
-    systemd-run --user --scope --quiet --unit="$unit" --slice="$SLICE" -p MemoryMax="${cap}G" -p MemorySwapMax=0 \
-      bash -c 'cd "$MEMSAFE_CWD" || exit 2; unset MEMSAFE_CWD
+    MEMSAFE_THREADS=$threads \
+    systemd-run --user --scope --quiet --unit="$unit" --slice="$SLICE" "${props[@]}" \
+      bash -c 'cd "$MEMSAFE_CWD" || exit 2; unset MEMSAFE_CWD; [ "$MEMSAFE_THREADS" = 0 ] && unset MEMSAFE_THREADS
                "$@" > >(tee -p >(head -c "$MEMSAFE_LOG_MAX" >> "$MEMSAFE_LOG")) 2> >(tee -p >(head -c "$MEMSAFE_LOG_MAX" >> "$MEMSAFE_LOG") >&2); rc=$?; wait
                cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); cat "$cg/memory.peak" > "'"$peakf"'" 2>/dev/null
                awk '"'"'$1 == "oom_kill" {print $2}'"'"' "$cg/memory.events" > "'"$peakf"'.oom" 2>/dev/null; exit $rc' memsafe-inner "$@"
@@ -205,18 +443,19 @@ run() {
     # systemd < 250 does not report oom-kill for scopes: fall back to the kernel's oom_kill count of the job's cgroup
     [ "$result" != oom-kill ] && [ "$(cat "$peakf.oom" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null && result=oom-kill
     [ "$rc" -ne 0 ] && [ "$result" = success ] && result=exit-code
-    local peak; peak=$( [ -s "$peakf" ] && awk '{printf "%.1f", $1/1073741824}' "$peakf" || { [ "$result" = oom-kill ] && echo ">=${cap}" || echo NA; })
+    peak=$( [ -s "$peakf" ] && awk '{printf "%.1f", $1/1073741824}' "$peakf" || { [ "$result" = oom-kill ] && echo ">=${cap}" || echo NA; })
     rm -f "$peakf" "$peakf.oom"; systemctl --user reset-failed "$unit" 2>/dev/null
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$(date -Is)" "$label" "$cap" "$result" "$rc" "$peak" "$waited" >> "$JOBS"
     echo "$(date -Is) memsafe end $label rc=$rc result=$result peak=${peak} GB" >> "$DIR/events.log"
     printf 'end\t%s\nresult\t%s\nrc\t%s\npeak_gb\t%s\nwaited_s\t%s\n' "$(date -Is)" "$result" "$rc" "$peak" "$waited" >> "$rd/meta.tsv"
     ( exec 9>"$LOCK"; flock -x 9; grep -vxF "$me" "$LEDGER" > "$LEDGER.tmp"; mv "$LEDGER.tmp" "$LEDGER" )
     if [ "$result" = oom-kill ] && [ "$attempt" -eq 1 ] && [ "$retry_gb" -gt "$cap" ]; then
-      [ "$retry_gb" -gt "$BUDGET_GB" ] && { echo "memsafe: retry ${retry_gb} GB > budget" >&2; exit "$rc"; }
+      [ "$retry_gb" -gt "$BUDGET_GB" ] && { echo "memsafe: retry ${retry_gb} GB > budget" >&2; finish; exit "$rc"; }
       echo "$(date -Is) memsafe retry $label: verified OOM at ${cap} GB, re-queued at ${retry_gb} GB" >> "$DIR/events.log"
       cap=$retry_gb; attempt=2; continue
     fi
     [ "$result" = oom-kill ] && echo "memsafe: $label killed at its ${cap} GB cap (verified cgroup OOM)" >&2
+    finish
     exit "$rc"
   done
 }
@@ -238,10 +477,59 @@ clean() {  # finished run folders (meta has a result line) older than DAYS; only
   [ -d "$RUNS" ] || return 0
   while IFS= read -r d; do
     [ -f "$d/.memsafe_run" ] && grep -q $'^result\t' "$d/meta.tsv" 2>/dev/null || continue
+    [ "$(run_state "$d")" = running ] && continue
     n=$((n + 1))
     if [ "$yes" -eq 1 ]; then rm -rf -- "$d" && echo "removed $d"; else echo "would remove $d ($(du -sh "$d" | cut -f1))"; fi
   done < <(find "$RUNS" -mindepth 1 -maxdepth 1 -type d -mtime +"$days")
   [ "$yes" -eq 1 ] || echo "$n finished run folder(s) older than $days days; rerun with --yes to delete them"
+}
+
+in_use() {  # 0 when a process of this user has its working folder inside $1
+  local p c
+  for p in /proc/[0-9]*; do
+    c=$(readlink "$p/cwd" 2>/dev/null) || continue
+    case "$c/" in "$1"/*) return 0 ;; esac
+  done
+  return 1
+}
+gc() {  # move (never delete) finished old run folders and the PATHs given into LEGACY; MOVED.tsv records every move
+  local days=14 yes=0 owner="" a d n=0 items=() to size last who
+  while [ $# -gt 0 ]; do case "$1" in
+    --yes) yes=1; shift ;;
+    --owner) owner=${2:-}; shift 2 ;;
+    *) if is_int "$1" && [ ! -e "$1" ]; then days=$1; else items+=("$1"); fi; shift ;;
+  esac; done
+  local legacy; mkdir -p "$LEGACY"; legacy=$(cd "$LEGACY" && pwd)
+  local cand=() whos=()
+  if [ -d "$RUNS" ]; then
+    while IFS= read -r d; do
+      [ -f "$d/.memsafe_run" ] && grep -q $'^result\t' "$d/meta.tsv" 2>/dev/null || continue
+      [ "$(run_state "$d")" = running ] && continue
+      cand+=("$d"); whos+=("memsafe run $(meta_last "$d" label)")
+    done < <(find "$RUNS" -mindepth 1 -maxdepth 1 -type d -mtime +"$days" | sort)
+  fi
+  for a in "${items[@]}"; do
+    [ -e "$a" ] || { echo "memsafe gc: $a does not exist" >&2; return 2; }
+    d=$(cd "$(dirname "$a")" && pwd)/$(basename "$a")
+    case "$d" in /|"$HOME"|"$RUNS"|"$legacy"|"$legacy"/*) echo "memsafe gc: refusing to move $d" >&2; return 2 ;; esac
+    case "$legacy/" in "$d"/*) echo "memsafe gc: refusing to move $d (it holds $legacy)" >&2; return 2 ;; esac
+    if in_use "$d"; then echo "memsafe gc: $d is the working folder of a running process; not moved" >&2; return 2; fi
+    cand+=("$d"); whos+=("${owner:--}")
+  done
+  [ -f "$legacy/MOVED.tsv" ] || printf 'moved_at\thost\tfrom\tto\tsize\tlast_change\tlikely_owner\n' > "$legacy/MOVED.tsv"
+  local i
+  for i in "${!cand[@]}"; do
+    d=${cand[$i]}; who=${whos[$i]}
+    to=$legacy/$(basename "$d"); [ -e "$to" ] && to=$to.$(date +%Y%m%d-%H%M%S)
+    size=$(du -sh "$d" 2>/dev/null | cut -f1); last=$(date -r "$d" +%F)
+    n=$((n + 1))
+    if [ "$yes" -eq 1 ]; then
+      mv -- "$d" "$to" || { echo "memsafe gc: move of $d failed" >&2; return 1; }
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "$HOST" "$d" "$to" "$size" "$last" "$who" >> "$legacy/MOVED.tsv"
+      echo "moved $d -> $to"
+    else echo "would move $d -> $to ($size, last change $last, $who)"; fi
+  done
+  [ "$yes" -eq 1 ] || echo "$n folder(s) to move into $legacy; rerun with --yes to move them"
 }
 
 doctor() {
@@ -255,13 +543,14 @@ doctor() {
   local sc=/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.subtree_control
   grep -qw memory "$sc" 2>/dev/null && ok "memory controller delegated to the user manager" \
     || no "memory controller not delegated ($sc); needs systemd >= 244 with Delegate=memory for user@.service"
+  if [ "$CPU_CAP" = 1 ]; then grep -qw cpu "$sc" 2>/dev/null && ok "cpu controller delegated (CPU_CAP=1)" || warn "CPU_CAP=1 but the cpu controller is not delegated: CPUQuota has no effect"; fi
   [ -r /proc/pressure/memory ] && ok "memory pressure (PSI) available" || no "/proc/pressure/memory missing (kernel >= 4.20 with PSI)"
   [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] && ok "linger on (queued jobs survive logout)" \
     || warn "linger off: jobs stop at logout (sudo loginctl enable-linger $(id -un))"
   if [ "$bad" -eq 0 ]; then
     systemd-run --user --scope --quiet -p MemoryMax=64M true 2>/dev/null && ok "test scope with MemoryMax started" || no "systemd-run --user --scope -p MemoryMax failed"
   fi
-  echo "  info  RAM ${TOTAL} GB, budget ${BUDGET_GB} GB, host reserve ${HOST_RESERVE_GB} GB, state $DIR, run folders $RUNS"
+  echo "  info  RAM ${TOTAL} GB, budget ${BUDGET_GB} GB, host reserve ${HOST_RESERVE_GB} GB, CPU budget ${CPU_BUDGET} threads, state $DIR, run folders $RUNS"
   [ "$BUDGET_GB" -gt 0 ] || no "budget ${BUDGET_GB} GB: set BUDGET_GB / HOST_RESERVE_GB for this host"
   [ "$bad" -eq 0 ] && echo "memsafe can run on this host." || echo "memsafe cannot run here until the FAIL lines are fixed."
   return "$bad"
@@ -269,10 +558,13 @@ doctor() {
 
 case "${1:-}" in
   run) shift; run "$@" ;;
-  status) status ;;
+  status) shift; if [ "${1:-}" = --hosts ]; then status_hosts "${2:-$HOSTS}"; else status; fi ;;
+  wait) shift; wait_runs "$@" ;;
+  suggest) shift; suggest "$@" ;;
   log) tail -n "${2:-20}" "$JOBS" | column -t -s $'\t' ;;
   runs) runs "${2:-20}" ;;
   clean) shift; clean "$@" ;;
+  gc) shift; gc "$@" ;;
   setup) setup; echo "$SLICE: MemoryMax=${BUDGET_GB}G" ;;
   doctor) doctor ;;
   *) echo "memsafe: unknown command '$1'" >&2; usage >&2; exit 2 ;;

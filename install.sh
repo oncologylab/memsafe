@@ -2,7 +2,7 @@
 # Install memsafe into a bin folder (default ~/.local/bin). No root needed.
 #
 #   curl -fsSL https://raw.githubusercontent.com/oncologylab/memsafe/main/install.sh | bash
-#   curl -fsSL .../install.sh | bash -s -- --version v1.0.0 --prefix /opt/tools/bin
+#   curl -fsSL .../install.sh | bash -s -- --version v1.2.0 --prefix /opt/tools/bin
 #   ./install.sh --local            (inside a git checkout: install bin/memsafe from this folder)
 set -euo pipefail
 REPO=${MEMSAFE_REPO:-oncologylab/memsafe}
